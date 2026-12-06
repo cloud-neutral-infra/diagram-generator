@@ -24,7 +24,9 @@ from embed_qr_codes import (
 # Default panel matches the right-hand QR-card area of the current 2564 x 902
 # promotional background.
 DEFAULT_PANEL_BOX = (0.706, 0.210, 0.279, 0.465)
-DEFAULT_PORTRAIT_PANEL_BOX = (0.028, 0.783, 0.944, 0.190)
+# The QR panel intentionally occupies the lower third of the portrait so the
+# two QR codes remain the primary visual subject on a phone screen.
+DEFAULT_PORTRAIT_PANEL_BOX = (0.028, 0.637, 0.944, 0.340)
 DEFAULT_TITLES = ("", "", "", "")
 DEFAULT_VALUES = (
     "Xconnect-支持群",
@@ -57,6 +59,43 @@ def fit_qr_crisp(qr: Image.Image, size: tuple[int, int]) -> Image.Image:
         ((target_width - resized.width) // 2, (target_height - resized.height) // 2),
     )
     return fitted
+
+
+def crop_xhs_qr_subject(image: Image.Image, auto_crop: bool = True) -> Image.Image:
+    """Extract the QR from a tall phone screenshot, then use normal cropping."""
+    image = image.convert("RGBA")
+    if not auto_crop:
+        return image
+
+    # XHS/WeChat-style screenshots are much taller than they are wide. Their
+    # QR code is the large dark square in the middle, below the group title and
+    # above the expiry note.
+    if image.height > image.width * 1.35:
+        pixels = image.load()
+        xs: list[int] = []
+        ys: list[int] = []
+        # Start below the screenshot's group title and stop before the expiry note.
+        for y in range(round(image.height * 0.36), round(image.height * 0.66)):
+            for x in range(image.width):
+                red, green, blue, alpha = pixels[x, y]
+                if alpha > 20 and min(red, green, blue) < 80:
+                    xs.append(x)
+                    ys.append(y)
+        if xs:
+            left, top, right, bottom = min(xs), min(ys), max(xs) + 1, max(ys) + 1
+            width = right - left
+            height = bottom - top
+            if width > image.width * 0.35 and height > image.height * 0.18 and abs(width - height) < image.width * 0.12:
+                side = max(width, height)
+                margin = max(8, round(side * 0.025))
+                side += margin * 2
+                center_x = (left + right) / 2
+                center_y = (top + bottom) / 2
+                crop_left = max(0, min(round(center_x - side / 2), image.width - side))
+                crop_top = max(0, min(round(center_y - side / 2), image.height - side))
+                return image.crop((crop_left, crop_top, crop_left + side, crop_top + side))
+
+    return crop_qr_subject(image, auto_crop=True)
 
 
 def draw_panel_background(canvas: Image.Image, box: tuple[int, int, int, int]) -> None:
@@ -181,6 +220,50 @@ def draw_portrait_two_panel(
         draw.text((cell_x + (cell_width - value_width) // 2, value_y), value, fill=(17, 45, 105, 255), font=value_font)
 
 
+def draw_qr_only_panel(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    qr: Image.Image,
+) -> None:
+    """Draw one clean portrait QR card without extra copy."""
+    x, y, width, height = box
+    draw_panel_background(canvas, box)
+    qr_size = min(round(height * 0.84), round(width * 0.70))
+    canvas.alpha_composite(
+        fit_qr_crisp(qr, (qr_size, qr_size)),
+        (x + (width - qr_size) // 2, y + (height - qr_size) // 2),
+    )
+
+
+def draw_portrait_single_panel(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    qr: Image.Image,
+    title: str,
+    value: str,
+    font_path: str | None,
+) -> None:
+    """Draw one centered portrait QR with a short message beneath it."""
+    x, y, width, height = box
+    draw_panel_background(canvas, box)
+    draw = ImageDraw.Draw(canvas)
+    qr_size = min(round(height * 0.65), round(width * 0.64))
+    qr_y = y + round(height * 0.07)
+    canvas.alpha_composite(
+        fit_qr_crisp(qr, (qr_size, qr_size)),
+        (x + (width - qr_size) // 2, qr_y),
+    )
+    center_x = x + width // 2
+    title_font = fit_font(draw, title, font_path, max(14, round(height * 0.075)), width - 40)
+    value_font = fit_font(draw, value, font_path, max(12, round(height * 0.060)), width - 40)
+    for text, font, top in (
+        (title, title_font, y + round(height * 0.75)),
+        (value, value_font, y + round(height * 0.86)),
+    ):
+        text_width = draw.textbbox((0, 0), text, font=font)[2]
+        draw.text((center_x - text_width // 2, top), text, fill=(17, 45, 105, 255), font=font)
+
+
 def make_xhs_graphic(
     template_path: Path,
     qr_paths: list[Path],
@@ -191,6 +274,7 @@ def make_xhs_graphic(
     orientation: str = "auto",
     font_path: str | None = None,
     auto_crop: bool = True,
+    qr_only: bool = False,
 ) -> None:
     if not 1 <= len(qr_paths) <= 4:
         raise ValueError("Use between one and four QR images")
@@ -214,10 +298,12 @@ def make_xhs_graphic(
     qrs: list[Image.Image] = []
     for path in qr_paths:
         with Image.open(path) as source_qr:
-            qrs.append(crop_qr_subject(source_qr, auto_crop=auto_crop))
+            qrs.append(crop_xhs_qr_subject(source_qr, auto_crop=auto_crop))
 
-    if len(qrs) == 1:
-        draw_single_panel(canvas, box, qrs[0], texts[0][0], texts[0][1], font_path)
+    if len(qrs) == 1 and qr_only:
+        draw_qr_only_panel(canvas, box, qrs[0])
+    elif len(qrs) == 1:
+        draw_portrait_single_panel(canvas, box, qrs[0], texts[0][0], texts[0][1], font_path)
     elif is_portrait and len(qrs) == 2:
         draw_portrait_two_panel(canvas, box, qrs, texts, font_path)
     else:
@@ -242,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument(f"--card{index}-value", default=None, help=f"Card {index} value/name")
     parser.add_argument("--font", dest="font_path", help="Font file for Chinese captions")
     parser.add_argument("--no-auto-crop", action="store_true", help="Do not remove title text above QR images")
+    parser.add_argument("--qr-only", action="store_true", help="Use one clean QR card without captions or promotional copy")
     return parser
 
 
@@ -268,6 +355,7 @@ def main() -> None:
             orientation=args.orientation,
             font_path=args.font_path,
             auto_crop=not args.no_auto_crop,
+            qr_only=args.qr_only,
         )
     except Exception as exc:
         raise SystemExit(f"Failed to create XHS graphic: {exc}") from exc
